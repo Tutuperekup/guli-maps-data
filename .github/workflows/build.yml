@@ -8,6 +8,7 @@ on:
     - cron: '17 3 2 * *'   # 2-го числа каждого месяца
 permissions:
   contents: write
+  id-token: write   # пропуск, по которому приложение узнаёт робота
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -57,7 +58,36 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest out/* --title "Map data $(date -u +%Y-%m-%d)" --notes "Source: $SRC. Map data © OpenStreetMap contributors, ODbL."
-      - name: Sync to app storage
+      # Кладём карты в приложение по одному файлу; SOURCE.txt последним: после него приложение видит новую карту.
+      # Если что-то не получилось, запуск помечается ошибкой и GitHub присылает письмо.
+      - name: Карты в приложение
         run: |
           sleep 20
-          curl -sS -m 900 "https://kartuli-ninuli.pages.dev/api/maps-sync" || true
+          APP=https://gulikartuli.com
+          for f in tbilisi.pmtiles georgia.pmtiles batumi.pmtiles kutaisi.pmtiles assets.bin assets.json SOURCE.txt; do
+            ok=""
+            for try in 1 2 3 4; do
+              T=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=gulikartuli.com" | jq -r .value)
+              R=$(curl -sS -m 300 -X POST -H "Authorization: Bearer $T" -H "Origin: $APP" "$APP/api/maps-sync?f=$f" || true)
+              echo "$f: ${R:0:300}"
+              if [ "$(echo "$R" | jq -r .ok 2>/dev/null)" = true ]; then ok=1; break; fi
+              sleep 20
+            done
+            test -n "$ok" || { echo "::error::Карта не попала в приложение: $f"; exit 1; }
+          done
+      - name: Проверка карт в приложении
+        run: |
+          V=$(curl -sSf "https://gulikartuli.com/maps/version.json"); echo "$V"
+          for f in tbilisi.pmtiles georgia.pmtiles batumi.pmtiles kutaisi.pmtiles assets.bin assets.json SOURCE.txt; do
+            A=$(stat -c %s "out/$f"); B=$(echo "$V" | jq -r --arg f "$f" '.files[$f]')
+            test "$A" = "$B" || { echo "::error::$f: в сборке $A, в приложении $B"; exit 1; }
+          done
+          echo "Все карты в приложении свежие"
+      # Запись в журнал раз в месяц: без активности 60 дней GitHub сам выключает расписание
+      - name: Журнал обновлений
+        run: |
+          echo "$(date -u +%Y-%m-%d) $SRC" >> UPDATES.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add UPDATES.txt && git commit -m "Карты обновлены $(date -u +%Y-%m-%d)"
+          git pull --rebase origin main && git push origin HEAD:main
